@@ -1,0 +1,16 @@
+{
+  "name": "practica-mcp",
+  "version": "1.0.0",
+  "description": "Practica: chatbot con cliente y servidor MCP propios (documentos en memoria)",
+  "type": "module",
+  "scripts": {
+    "test-server": "node test-server-only.mjs",
+    "start": "node main.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.11.0",
+    "dotenv": "^16.4.5",
+    "openai": "^4.0.0",
+    "zod": "^3.23.8"
+  }
+}
