@@ -4,13 +4,67 @@ import { stdin, stdout } from 'node:process';
 import OpenAI from 'openai';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { CreateMessageRequestSchema, LoggingMessageNotificationSchema, ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// Roots: el USUARIO decide qué carpetas puede tocar el servidor, pasándolas como argumentos al arrancar.
+// Ej: node main.mjs archivos otra-carpeta
+const rootPaths = process.argv.slice(2);
+if (rootPaths.length === 0) {
+  console.log('Uso: node main.mjs <root1> [root2] ...');
+  console.log('Ejemplo: node main.mjs archivos');
+  process.exit(1);
+}
+const roots = rootPaths.map((p) => {
+  const absolute = path.resolve(p);
+  return { uri: pathToFileURL(absolute).href, name: path.basename(absolute) }; // objeto Root: siempre uri file://
+});
+console.log(`Roots permitidos: ${roots.map(r => `${r.name} (${r.uri})`).join(', ')}`);
 
 const NVIDIA_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
 const llm = new OpenAI({ apiKey: process.env.NVIDIA_API_KEY, baseURL: 'https://integrate.api.nvidia.com/v1' });
 
 // 1. Cliente MCP: se conecta al servidor de documentos (subproceso, transporte stdio)
 const transport = new StdioClientTransport({ command: process.execPath, args: ['mcp_server.mjs'] });
-const mcpClient = new Client({ name: 'documentos-chatbot', version: '1.0.0' });
+
+// Declaramos la capacidad de "sampling": el cliente acepta pagar/ejecutar llamadas al LLM que el servidor le pida
+const mcpClient = new Client(
+  { name: 'documentos-chatbot', version: '1.0.0' },
+  { capabilities: { sampling: {}, roots: { listChanged: true } } }
+);
+
+// Roots: cuando el servidor pregunta "¿a qué directorios tengo acceso?", le devolvemos los que eligió el usuario
+mcpClient.setRequestHandler(ListRootsRequestSchema, async () => ({ roots }));
+
+// Callback de muestreo: cuando el servidor pide "llama al LLM por mí", esto es lo que responde
+mcpClient.setRequestHandler(CreateMessageRequestSchema, async (request) => {
+  const { messages: samplingMessages, systemPrompt, maxTokens } = request.params;
+
+  const llmMessages = [
+    ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+    ...samplingMessages.map(m => ({ role: m.role, content: m.content.text }))
+  ];
+
+  console.log('  🧠 el servidor pidió muestreo (sampling), llamando a NVIDIA por él...');
+  const response = await llm.chat.completions.create({
+    model: NVIDIA_MODEL,
+    max_tokens: maxTokens,
+    messages: llmMessages
+  });
+
+  return {
+    model: NVIDIA_MODEL,
+    role: 'assistant',
+    content: { type: 'text', text: response.choices[0].message.content }
+  };
+});
+
+// Registro de eventos: el servidor decide QUÉ mandar, nosotros decidimos CÓMO mostrarlo (acá, print a consola)
+mcpClient.setNotificationHandler(LoggingMessageNotificationSchema, (notification) => {
+  console.log(`  📝 [servidor] ${notification.params.data}`);
+});
+
 await mcpClient.connect(transport);
 
 // 2. Pedimos al servidor MCP su lista de herramientas y la convertimos al formato que espera el LLM
@@ -75,7 +129,16 @@ async function runCompletionLoop() {
       const args = JSON.parse(toolCall.function.arguments || '{}');
       console.log(`  🔧 llamando a ${toolCall.function.name}(${JSON.stringify(args)}) vía MCP...`);
 
-      const result = await mcpClient.callTool({ name: toolCall.function.name, arguments: args });
+      const result = await mcpClient.callTool(
+        { name: toolCall.function.name, arguments: args },
+        undefined,
+        {
+          onprogress: ({ progress, total, message }) => {
+            const pct = total ? ` (${Math.round((progress / total) * 100)}%)` : '';
+            console.log(`  📊 progreso: ${progress}${total ? `/${total}` : ''}${pct}${message ? ` — ${message}` : ''}`);
+          }
+        }
+      );
       const resultText = result.content.map(b => b.text).join('\n');
 
       messages.push({ role: 'tool', tool_call_id: toolCall.id, content: resultText });

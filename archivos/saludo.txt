@@ -1,0 +1,2 @@
+Hola desde un archivo real en disco.
+Este archivo vive dentro del root permitido.
